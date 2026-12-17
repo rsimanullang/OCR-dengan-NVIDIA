@@ -57,18 +57,29 @@ if errorlevel 1 (
 echo.
 echo Pilih perangkat OCR:
 echo   1. Processor (CPU)
-echo   2. GPU NVIDIA (CUDA)
-choice /c 12 /n /m "Pilihan [1/2]: "
-if errorlevel 2 (
-    set "OCR_DEVICE=cuda"
-) else (
-    set "OCR_DEVICE=cpu"
-)
+echo   2. GPU NVIDIA (CUDA - seimbang)
+echo   3. GPU NVIDIA (CUDA - maksimal)
+choice /c 123 /n /m "Pilihan [1/2/3]: "
+if errorlevel 3 goto :cuda_max
+if errorlevel 2 goto :cuda_balanced
+set "OCR_DEVICE=cpu"
+set "OCR_GPU_MODE=balanced"
+goto :run_ocr
 
+:cuda_balanced
+set "OCR_DEVICE=cuda"
+set "OCR_GPU_MODE=balanced"
+goto :run_ocr
+
+:cuda_max
+set "OCR_DEVICE=cuda"
+set "OCR_GPU_MODE=max"
+
+:run_ocr
 if defined PYTHON_CMD (
-    %PYTHON_CMD% "OCR HC.py" --device %OCR_DEVICE%
+    %PYTHON_CMD% "OCR HC.py" --device %OCR_DEVICE% --gpu-mode %OCR_GPU_MODE%
 ) else (
-    start "" /wait "%APP_EXE%" --device %OCR_DEVICE%
+    start "" /wait "%APP_EXE%" --device %OCR_DEVICE% --gpu-mode %OCR_GPU_MODE%
 )
 if errorlevel 1 pause
 goto :end

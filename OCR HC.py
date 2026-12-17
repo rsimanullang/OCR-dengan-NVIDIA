@@ -44,8 +44,10 @@ except ImportError:
 # CONFIGURATION
 # ============================================================
 
+APP_VERSION = "2.0.0"
 OCR_READER = None
 OCR_DEVICE = "auto"
+OCR_GPU_MODE = "balanced"
 OCR_BATCH_SIZE = 1
 OCR_LOCK = threading.Lock()
 OUTPUT_CSV = "ocr_result.csv"
@@ -56,6 +58,7 @@ try:
 except (TypeError, ValueError):
     MAX_WORKERS = _DEFAULT_WORKERS
 CUDA_ARCHIVE_WORKERS = min(4, _DEFAULT_WORKERS)
+CUDA_MAX_ARCHIVE_WORKERS = min(8, _DEFAULT_WORKERS)
 DEBUG_MODE = False
 DEBUG_DIR_NAME = "ocr_debug"
 
@@ -180,20 +183,27 @@ def clean_integer(value):
 
 def select_worker_count(show_device=True):
     """Choose archive workers and, in GUI mode, the OCR processing device."""
-    global MAX_WORKERS, OCR_DEVICE
+    global MAX_WORKERS, OCR_DEVICE, OCR_GPU_MODE
 
     choices = (4, 6, 8, 10)
     default_choice = min(choices, key=lambda value: abs(value - MAX_WORKERS))
     cuda_available = torch is not None and torch.cuda.is_available()
-    device_options = {"Processor (CPU)": "cpu"}
+    device_options = {"Processor (CPU)": ("cpu", "balanced")}
     if cuda_available:
-        device_options["NVIDIA GPU (CUDA)"] = "cuda"
+        device_options["NVIDIA GPU (CUDA - balanced)"] = ("cuda", "balanced")
+        device_options["NVIDIA GPU (CUDA - maximum)"] = ("cuda", "max")
     default_device = "cuda" if cuda_available else "cpu"
     default_device_label = next(
-        label for label, device in device_options.items()
+        label
+        for label, (device, mode) in device_options.items()
         if device == default_device
+        and (device != "cuda" or mode == OCR_GPU_MODE)
     )
-    selected = {"workers": default_choice, "device": OCR_DEVICE}
+    selected = {
+        "workers": default_choice,
+        "device": OCR_DEVICE,
+        "gpu_mode": OCR_GPU_MODE,
+    }
 
     root = tk.Tk()
     root.title("OCR Performance Settings")
@@ -253,18 +263,27 @@ def select_worker_count(show_device=True):
         device_dropdown.pack(anchor="w")
 
         def update_worker_controls(_event=None):
-            use_cuda = device_options.get(device_variable.get()) == "cuda"
+            selected_device, selected_mode = device_options.get(
+                device_variable.get(),
+                (default_device, "balanced"),
+            )
+            use_cuda = selected_device == "cuda"
             if use_cuda:
-                worker_variable.set(str(CUDA_ARCHIVE_WORKERS))
+                archive_workers = (
+                    CUDA_MAX_ARCHIVE_WORKERS
+                    if selected_mode == "max"
+                    else CUDA_ARCHIVE_WORKERS
+                )
+                worker_variable.set(str(archive_workers))
                 worker_dropdown.configure(
-                    values=(str(CUDA_ARCHIVE_WORKERS),),
+                    values=(str(archive_workers),),
                     state="disabled",
                 )
                 worker_label.configure(text="Archive workers")
                 worker_help.configure(
                     text=(
-                        "NVIDIA CUDA selected; using "
-                        f"{CUDA_ARCHIVE_WORKERS} archive worker(s)."
+                        f"NVIDIA CUDA {selected_mode} selected; using "
+                        f"{archive_workers} archive worker(s)."
                     )
                 )
             else:
@@ -284,13 +303,18 @@ def select_worker_count(show_device=True):
 
     def continue_processing():
         selected_device = selected["device"]
+        selected_mode = selected["gpu_mode"]
         if show_device and device_variable is not None:
-            selected_device = device_options.get(
+            selected_device, selected_mode = device_options.get(
                 device_variable.get(),
-                default_device,
+                (default_device, "balanced"),
             )
         if selected_device == "cuda":
-            selected_workers = CUDA_ARCHIVE_WORKERS
+            selected_workers = (
+                CUDA_MAX_ARCHIVE_WORKERS
+                if selected_mode == "max"
+                else CUDA_ARCHIVE_WORKERS
+            )
         else:
             try:
                 selected_workers = int(worker_variable.get())
@@ -301,6 +325,7 @@ def select_worker_count(show_device=True):
 
         selected["workers"] = selected_workers
         selected["device"] = selected_device
+        selected["gpu_mode"] = selected_mode
         root.destroy()
 
     buttons = ttk.Frame(container)
@@ -318,6 +343,7 @@ def select_worker_count(show_device=True):
 
     MAX_WORKERS = int(selected["workers"])
     OCR_DEVICE = selected["device"]
+    OCR_GPU_MODE = selected["gpu_mode"]
     os.environ["OCR_MAX_WORKERS"] = str(MAX_WORKERS)
     return MAX_WORKERS
 
@@ -465,8 +491,8 @@ def find_archives(folder):
 # EASYOCR
 # ============================================================
 
-def configure_ocr_engine(device="auto"):
-    global OCR_DEVICE, OCR_BATCH_SIZE, OCR_READER
+def configure_ocr_engine(device="auto", gpu_mode="balanced"):
+    global OCR_DEVICE, OCR_GPU_MODE, OCR_BATCH_SIZE, OCR_READER
 
     if easyocr is None or torch is None:
         print(
@@ -498,9 +524,10 @@ def configure_ocr_engine(device="auto"):
             print(f"Peringatan: CUDA tidak dapat dipakai ({e}); memakai CPU.")
             OCR_DEVICE = "cpu"
 
+    OCR_GPU_MODE = gpu_mode
     if OCR_DEVICE == "cuda":
         print(f"EasyOCR menggunakan GPU CUDA: {gpu_name}")
-        OCR_BATCH_SIZE = 16
+        OCR_BATCH_SIZE = 32 if gpu_mode == "max" else 16
         print(f"EasyOCR recognition batch size: {OCR_BATCH_SIZE}")
     else:
         print("EasyOCR menggunakan CPU.")
@@ -6014,23 +6041,36 @@ def write_csv(
 # ============================================================
 
 def main():
-    global MAX_WORKERS
+    global MAX_WORKERS, OCR_GPU_MODE
 
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--folder", default=None)
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default=None)
+    parser.add_argument("--gpu-mode", choices=("balanced", "max"), default=None)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {APP_VERSION}",
+    )
     parser.add_argument("--no-pause", action="store_true")
     args, _ = parser.parse_known_args()
+
+    if args.gpu_mode is not None:
+        OCR_GPU_MODE = args.gpu_mode
 
     if args.workers is not None:
         MAX_WORKERS = max(1, min(10, int(args.workers)))
         os.environ["OCR_MAX_WORKERS"] = str(MAX_WORKERS)
     elif args.device == "cuda":
-        MAX_WORKERS = CUDA_ARCHIVE_WORKERS
+        MAX_WORKERS = (
+            CUDA_MAX_ARCHIVE_WORKERS
+            if OCR_GPU_MODE == "max"
+            else CUDA_ARCHIVE_WORKERS
+        )
         os.environ["OCR_MAX_WORKERS"] = str(MAX_WORKERS)
         print(
-            "NVIDIA CUDA selected; using "
+            f"NVIDIA CUDA {OCR_GPU_MODE} selected; using "
             f"{MAX_WORKERS} archive worker(s)."
         )
     else:
@@ -6119,7 +6159,7 @@ def main():
 
         return
 
-    if not configure_ocr_engine(args.device):
+    if not configure_ocr_engine(args.device, OCR_GPU_MODE):
         wait_for_exit(args.no_pause)
         return
 

@@ -1,6 +1,8 @@
-# Cek Attachment OWS (`OCR HC`)
+# Cek Attachment OWS (`OCR HC`) — v2.0.0
 
 Parallel in-memory OCR processor menggunakan **EasyOCR** (PyTorch, mendukung GPU CUDA NVIDIA) untuk mengekstrak data **G-NetTrack** dan **Speedtest** dari arsip `.rar` / `.zip` (berisi gambar maupun video) dan menyimpannya ke file CSV (`ocr_result.csv`).
+
+Versi 2.0.0 menambahkan mode GPU seimbang/maksimal dengan ukuran batch dan jumlah worker arsip yang berbeda.
 
 ## Fitur Utama
 
@@ -9,7 +11,8 @@ Parallel in-memory OCR processor menggunakan **EasyOCR** (PyTorch, mendukung GPU
 - Mengekstrak parameter G-NetTrack (`Longitude`, `Latitude`, `MCC`, `MNC`, `Serving Type`, `eNodeBID`, `PCI`, `CID`, `RSRP`, `SINR`) serta skor/validasi.
 - Mengklasifikasikan dan mem-parsing hasil Speedtest (`Download` / `Upload` dalam Mbps).
 - Menghasilkan output `ocr_result.csv` langsung di dalam folder arsip yang dipilih.
-- Tersedia antarmuka GUI (Tkinter) untuk memilih jumlah worker, perangkat pemrosesan (CPU atau GPU NVIDIA), dan folder target, serta opsi CLI (`--folder`, `--workers`, `--device`, `--no-pause`).
+- Tersedia antarmuka GUI (Tkinter) untuk memilih CPU, GPU seimbang, atau GPU maksimal; mode GPU mengatur batch OCR dan jumlah worker arsip.
+- Opsi CLI: `--folder`, `--workers`, `--device`, `--gpu-mode`, `--no-pause`, dan `--version`.
 
 ## Struktur File
 
@@ -28,7 +31,7 @@ Parallel in-memory OCR processor menggunakan **EasyOCR** (PyTorch, mendukung GPU
 ## Cara Menjalankan
 
 ### Menggunakan Launcher Windows
-Jalankan `Start OCR HC.bat` (klik dua kali atau melalui Command Prompt), lalu pilih `1` untuk Processor (CPU) atau `2` untuk GPU NVIDIA (CUDA). GPU memerlukan PyTorch CUDA yang mendukung kartu NVIDIA tersebut.
+Jalankan `Start OCR HC.bat` (klik dua kali atau melalui Command Prompt), lalu pilih `1` untuk Processor (CPU), `2` untuk GPU seimbang (batch 16), atau `3` untuk GPU maksimal (batch 32). Mode maksimal memproses beberapa arsip untuk memberi GPU lebih banyak pekerjaan; utilisasi semua CUDA core tidak bisa dipaksa konstan dan bergantung pada ukuran/banyaknya teks. GPU memerlukan PyTorch CUDA yang mendukung kartu NVIDIA tersebut.
 
 ### Melalui Terminal / CLI
 ```bash
@@ -38,10 +41,10 @@ python "OCR HC.py"
 
 Atau dengan argumen CLI langsung tanpa popup GUI:
 ```bash
-python "OCR HC.py" --folder "D:\Path\Ke\Folder\Arsip" --workers 4 --no-pause
+python "OCR HC.py" --folder "D:\Path\Ke\Folder\Arsip" --device cuda --gpu-mode max --no-pause
 ```
 
-Dialog pembuka menyediakan pilihan **Processor (CPU)** atau **NVIDIA GPU (CUDA)**. Jika CUDA dipilih, OCR menggunakan batch pengenalan 16 dan hingga 4 archive worker agar ekstraksi/preprocessing dapat berjalan sambil GPU mengenali teks. Dialog `OCR_MAX_WORKERS` dilewati; jumlah worker dapat ditentukan manual dengan `--workers`. Di CLI, gunakan `--device cpu` atau `--device cuda`; `--device cuda` akan menampilkan error bila CUDA tidak tersedia atau GPU tidak didukung build PyTorch yang dipasang. Mode `--device auto` memilih CUDA bila tes kernel berhasil dan CPU jika tidak. Bobot model EasyOCR diunduh pada pemakaian pertama.
+Dialog pembuka menyediakan pilihan **Processor (CPU)** atau **NVIDIA GPU (CUDA)** dengan mode seimbang/maksimal. Mode seimbang menggunakan batch pengenalan 16 dan hingga 4 archive worker; mode maksimal memakai batch 32 dan hingga 8 worker. Di CLI, gunakan `--device cpu` atau `--device cuda --gpu-mode max`; pilihan `--gpu-mode balanced` memakai setelan seimbang. `--device cuda` menampilkan error bila CUDA tidak tersedia atau GPU tidak didukung build PyTorch. `--device auto` memilih CUDA bila tes kernel berhasil dan CPU jika tidak. Bobot model EasyOCR diunduh pada pemakaian pertama.
 
 ## Build Executable (Opsional)
 
