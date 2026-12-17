@@ -11,10 +11,10 @@ import subprocess
 import tempfile
 import shutil
 import sys
-import multiprocessing
 import argparse
+import threading
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import tkinter as tk
 from tkinter import filedialog, ttk
@@ -29,9 +29,11 @@ except ImportError:
     cv2 = None
 
 try:
-    import pytesseract
+    import easyocr
+    import torch
 except ImportError:
-    pytesseract = None
+    easyocr = None
+    torch = None
 
 try:
     import rarfile
@@ -42,7 +44,10 @@ except ImportError:
 # CONFIGURATION
 # ============================================================
 
-TESSERACT_PATH = None
+OCR_READER = None
+OCR_DEVICE = "auto"
+OCR_BATCH_SIZE = 1
+OCR_LOCK = threading.Lock()
 OUTPUT_CSV = "ocr_result.csv"
 # Default to up to 10 workers; override with OCR_MAX_WORKERS=4/6/8/10 to benchmark.
 _DEFAULT_WORKERS = min(10, max(1, os.cpu_count() or 1))
@@ -50,6 +55,7 @@ try:
     MAX_WORKERS = max(1, min(10, int(os.environ.get("OCR_MAX_WORKERS", _DEFAULT_WORKERS))))
 except (TypeError, ValueError):
     MAX_WORKERS = _DEFAULT_WORKERS
+CUDA_ARCHIVE_WORKERS = min(4, _DEFAULT_WORKERS)
 DEBUG_MODE = False
 DEBUG_DIR_NAME = "ocr_debug"
 
@@ -172,20 +178,29 @@ def clean_integer(value):
 # SELECT OCR WORKER COUNT (FIRST STARTUP DIALOG)
 # ============================================================
 
-def select_worker_count():
-    """Show the OCR_MAX_WORKERS selector immediately when the script starts."""
-    global MAX_WORKERS
+def select_worker_count(show_device=True):
+    """Choose archive workers and, in GUI mode, the OCR processing device."""
+    global MAX_WORKERS, OCR_DEVICE
 
     choices = (4, 6, 8, 10)
     default_choice = min(choices, key=lambda value: abs(value - MAX_WORKERS))
-    selected = {"value": default_choice}
+    cuda_available = torch is not None and torch.cuda.is_available()
+    device_options = {"Processor (CPU)": "cpu"}
+    if cuda_available:
+        device_options["NVIDIA GPU (CUDA)"] = "cuda"
+    default_device = "cuda" if cuda_available else "cpu"
+    default_device_label = next(
+        label for label, device in device_options.items()
+        if device == default_device
+    )
+    selected = {"workers": default_choice, "device": OCR_DEVICE}
 
     root = tk.Tk()
     root.title("OCR Performance Settings")
     root.resizable(False, False)
     root.attributes("-topmost", True)
 
-    width, height = 390, 185
+    width, height = 410, 275 if show_device else 185
     screen_width = root.winfo_screenwidth()
     screen_height = root.winfo_screenheight()
     x = max(0, (screen_width - width) // 2)
@@ -195,37 +210,97 @@ def select_worker_count():
     container = ttk.Frame(root, padding=16)
     container.pack(fill="both", expand=True)
 
-    ttk.Label(
+    worker_label = ttk.Label(
         container,
         text="Select OCR_MAX_WORKERS",
         font=("Segoe UI", 11, "bold")
-    ).pack(anchor="w")
+    )
+    worker_label.pack(anchor="w")
 
-    ttk.Label(
+    worker_help = ttk.Label(
         container,
         text="Choose the number of archive-processing workers before starting."
-    ).pack(anchor="w", pady=(5, 10))
+    )
+    worker_help.pack(anchor="w", pady=(5, 10))
 
-    variable = tk.StringVar(value=str(default_choice))
-    dropdown = ttk.Combobox(
+    worker_variable = tk.StringVar(value=str(default_choice))
+    worker_dropdown = ttk.Combobox(
         container,
-        textvariable=variable,
+        textvariable=worker_variable,
         values=[str(value) for value in choices],
         state="readonly",
         width=12
     )
-    dropdown.pack(anchor="w")
+    worker_dropdown.pack(anchor="w")
+
+    device_dropdown = None
+    device_variable = None
+    if show_device:
+        ttk.Label(
+            container,
+            text="OCR device",
+            font=("Segoe UI", 10, "bold")
+        ).pack(anchor="w", pady=(12, 4))
+
+        device_variable = tk.StringVar(value=default_device_label)
+        device_dropdown = ttk.Combobox(
+            container,
+            textvariable=device_variable,
+            values=list(device_options),
+            state="readonly",
+            width=24
+        )
+        device_dropdown.pack(anchor="w")
+
+        def update_worker_controls(_event=None):
+            use_cuda = device_options.get(device_variable.get()) == "cuda"
+            if use_cuda:
+                worker_variable.set(str(CUDA_ARCHIVE_WORKERS))
+                worker_dropdown.configure(
+                    values=(str(CUDA_ARCHIVE_WORKERS),),
+                    state="disabled",
+                )
+                worker_label.configure(text="Archive workers")
+                worker_help.configure(
+                    text=(
+                        "NVIDIA CUDA selected; using "
+                        f"{CUDA_ARCHIVE_WORKERS} archive worker(s)."
+                    )
+                )
+            else:
+                worker_dropdown.configure(
+                    values=[str(value) for value in choices],
+                    state="readonly",
+                )
+                if worker_variable.get() == "1":
+                    worker_variable.set(str(default_choice))
+                worker_label.configure(text="Select OCR_MAX_WORKERS")
+                worker_help.configure(
+                    text="Choose the number of archive-processing workers before starting."
+                )
+
+        device_dropdown.bind("<<ComboboxSelected>>", update_worker_controls)
+        update_worker_controls()
 
     def continue_processing():
-        try:
-            selected_value = int(variable.get())
-        except (TypeError, ValueError):
-            selected_value = default_choice
+        selected_device = selected["device"]
+        if show_device and device_variable is not None:
+            selected_device = device_options.get(
+                device_variable.get(),
+                default_device,
+            )
+        if selected_device == "cuda":
+            selected_workers = CUDA_ARCHIVE_WORKERS
+        else:
+            try:
+                selected_workers = int(worker_variable.get())
+            except (TypeError, ValueError):
+                selected_workers = default_choice
+            if selected_workers not in choices:
+                selected_workers = default_choice
 
-        if selected_value not in choices:
-            selected_value = default_choice
-
-        selected["value"] = selected_value
+        selected["workers"] = selected_workers
+        selected["device"] = selected_device
         root.destroy()
 
     buttons = ttk.Frame(container)
@@ -238,10 +313,11 @@ def select_worker_count():
 
     # Closing the dialog keeps the current/default worker count and continues.
     root.protocol("WM_DELETE_WINDOW", continue_processing)
-    dropdown.focus_set()
+    worker_dropdown.focus_set()
     root.mainloop()
 
-    MAX_WORKERS = int(selected["value"])
+    MAX_WORKERS = int(selected["workers"])
+    OCR_DEVICE = selected["device"]
     os.environ["OCR_MAX_WORKERS"] = str(MAX_WORKERS)
     return MAX_WORKERS
 
@@ -386,70 +462,131 @@ def find_archives(folder):
 
 
 # ============================================================
-# TESSERACT
+# EASYOCR
 # ============================================================
 
-def configure_tesseract():
-    global TESSERACT_PATH
+def configure_ocr_engine(device="auto"):
+    global OCR_DEVICE, OCR_BATCH_SIZE, OCR_READER
 
-    if pytesseract is None:
+    if easyocr is None or torch is None:
         print(
-            "\nERROR: pytesseract is not installed.\n\n"
-            "Run:\npython -m pip install pytesseract"
+            "\nERROR: EasyOCR or PyTorch is not installed.\n\n"
+            "Run:\npython -m pip install -r requirements.txt"
         )
         return False
 
-    if TESSERACT_PATH:
-        if os.path.isfile(TESSERACT_PATH):
-            pytesseract.pytesseract.tesseract_cmd = TESSERACT_PATH
-            return True
+    cuda_available = torch.cuda.is_available()
+    if device == "cuda" and not cuda_available:
+        print(
+            "\nERROR: CUDA was requested, but PyTorch cannot access an NVIDIA GPU."
+        )
         return False
 
-    base_dir = get_bundled_base_dir()
-    bundled_tesseract = os.path.join(base_dir, "tesseract", "tesseract.exe")
-    bundled_tessdata = os.path.join(base_dir, "tesseract", "tessdata")
-    if os.path.isfile(bundled_tesseract):
-        pytesseract.pytesseract.tesseract_cmd = bundled_tesseract
-        TESSERACT_PATH = bundled_tesseract
-        if os.path.isdir(bundled_tessdata):
-            os.environ["TESSDATA_PREFIX"] = bundled_tessdata
-        return True
+    OCR_DEVICE = (
+        "cuda"
+        if device == "cuda" or (device == "auto" and cuda_available)
+        else "cpu"
+    )
+    if OCR_DEVICE == "cuda":
+        try:
+            gpu_name = torch.cuda.get_device_name(0)
+            torch.ones(1, device="cuda").sum().item()
+        except Exception as e:
+            if device == "cuda":
+                print(f"\nERROR: CUDA terdeteksi tetapi tidak dapat menjalankan kernel: {e}")
+                return False
+            print(f"Peringatan: CUDA tidak dapat dipakai ({e}); memakai CPU.")
+            OCR_DEVICE = "cpu"
 
-    possible_paths = [
-        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-        os.path.expandvars(
-            r"%LOCALAPPDATA%\Programs\Tesseract-OCR\tesseract.exe"
-        ),
-    ]
-
-    for path in possible_paths:
-        if os.path.isfile(path):
-            pytesseract.pytesseract.tesseract_cmd = path
-            TESSERACT_PATH = path
-            return True
+    if OCR_DEVICE == "cuda":
+        print(f"EasyOCR menggunakan GPU CUDA: {gpu_name}")
+        OCR_BATCH_SIZE = 16
+        print(f"EasyOCR recognition batch size: {OCR_BATCH_SIZE}")
+    else:
+        print("EasyOCR menggunakan CPU.")
+        OCR_BATCH_SIZE = 1
 
     try:
-        result = subprocess.run(
-            ["where", "tesseract"],
-            capture_output=True,
-            text=True,
-            shell=True
+        OCR_READER = easyocr.Reader(
+            ["en"],
+            gpu=OCR_DEVICE == "cuda",
+            verbose=False,
+        )
+    except Exception as e:
+        OCR_READER = None
+        print(f"\nERROR: Gagal menginisialisasi EasyOCR pada {OCR_DEVICE}: {e}")
+        return False
+
+    return True
+
+
+def ocr_read_data(image, allowlist=None):
+    if image is None:
+        return []
+
+    if OCR_READER is None:
+        raise RuntimeError("EasyOCR belum diinisialisasi.")
+
+    with OCR_LOCK:
+        detections = OCR_READER.readtext(
+            image,
+            detail=1,
+            batch_size=OCR_BATCH_SIZE,
+            paragraph=False,
+            allowlist=allowlist,
         )
 
-        if result.returncode == 0:
-            for line in result.stdout.splitlines():
-                line = line.strip()
+    results = []
+    for bbox, text, confidence in detections:
+        xs = [point[0] for point in bbox]
+        ys = [point[1] for point in bbox]
+        left = min(xs)
+        top = min(ys)
+        width = max(xs) - left
+        height = max(ys) - top
+        results.append({
+            "text": text,
+            "left": left,
+            "top": top,
+            "width": width,
+            "height": height,
+            "confidence": float(confidence) * 100,
+            "cy": top + height / 2,
+        })
 
-                if os.path.isfile(line):
-                    pytesseract.pytesseract.tesseract_cmd = line
-                    TESSERACT_PATH = line
-                    return True
+    line_groups = []
+    for item in results:
+        for group in line_groups:
+            tolerance = max(item["height"], group["height"], 1) * 0.5
+            if abs(item["cy"] - group["cy"]) <= tolerance:
+                group["items"].append(item)
+                group["cy"] = (
+                    sum(row["cy"] for row in group["items"])
+                    / len(group["items"])
+                )
+                group["height"] = max(group["height"], item["height"])
+                break
+        else:
+            line_groups.append({
+                "items": [item],
+                "cy": item["cy"],
+                "height": item["height"],
+            })
 
-    except Exception:
-        pass
+    for line_num, group in enumerate(line_groups, 1):
+        for item in group["items"]:
+            item["line_num"] = line_num
+            item["block_num"] = line_num
+            item["par_num"] = 1
+            del item["cy"]
 
-    return False
+    return results
+
+
+def ocr_image_to_string(image, allowlist=None):
+    return "\n".join(
+        item["text"] for item in ocr_read_data(image, allowlist)
+    )
 
 
 # ============================================================
@@ -461,9 +598,8 @@ def ocr_image_original(image):
         if image is None:
             return ""
 
-        text = pytesseract.image_to_string(
-            image,
-            config="--psm 6"
+        text = ocr_image_to_string(
+            image
         )
 
         return normalize_text(text)
@@ -512,10 +648,9 @@ def ocr_image_processed(image):
 
         processed = preprocess_for_ocr(image)
 
-        # PSM 11 - sparse text
-        text = pytesseract.image_to_string(
-            processed,
-            config="--psm 11"
+        # Sparse-text pass on the thresholded image.
+        text = ocr_image_to_string(
+            processed
         )
 
         return normalize_text(text)
@@ -535,7 +670,7 @@ def ocr_gnet_targeted(image):
     colors instead of applying a destructive global threshold.
     """
     try:
-        if image is None or cv2 is None or pytesseract is None:
+        if image is None or cv2 is None or OCR_READER is None:
             return ""
 
         h, w = image.shape[:2]
@@ -563,12 +698,10 @@ def ocr_gnet_targeted(image):
                 interpolation=cv2.INTER_CUBIC,
             )
 
-        # PSM 6 keeps the panel's label/value pairs together and was notably
-        # more accurate than native full-frame OCR for this recording.
+        # Keep the panel's label/value pairs together for OCR.
         return normalize_text(
-            pytesseract.image_to_string(
+            ocr_image_to_string(
                 gray,
-                config="--oem 3 --psm 6",
             )
         )
 
@@ -873,7 +1006,7 @@ def _extract_gnet_cid(text, serving_type="", int_raw=None):
     patterns = (
         r"(?<![A-Za-z0-9])CELL\s*ID\s*[:=]?\s*([0-9Oo]{1,10})(?![0-9Oo])",
         r"(?<![A-Za-z])CID\s*[:=\-]*\s*([0-9Oo]{1,10})(?![0-9Oo])",
-        # Common Tesseract confusions for CID on small/dark G-NetTrack screens.
+        # Common OCR confusions for CID on small/dark G-NetTrack screens.
         # OCR may render the value delimiter as a sequence such as ":-4".
         r"(?<![A-Za-z])C[I1l]?B\s*[:=\-]*\s*([0-9Oo]{1,10})(?![0-9Oo])",
         r"(?<![A-Za-z0-9])CI\s*[:=]\s*([0-9Oo]{1,10})(?![0-9Oo])",
@@ -1299,7 +1432,7 @@ def _is_dark_image(image):
         return False
 
 
-def ocr_speedtest_data(image, config, invert=False):
+def ocr_speedtest_data(image, invert=False):
     try:
 
         if image is None:
@@ -1342,40 +1475,25 @@ def ocr_speedtest_data(image, config, invert=False):
             cv2.NORM_MINMAX
         )
 
-        data = pytesseract.image_to_data(
-            gray,
-            config=config,
-            output_type=pytesseract.Output.DICT
-        )
+        data = ocr_read_data(gray)
 
         results = []
 
-        count = len(
-            data["text"]
-        )
-
-        for i in range(count):
-
-            raw = data["text"][i].strip()
+        for item in data:
+            raw = item["text"].strip()
 
             if not raw:
                 continue
 
-            try:
-                confidence = float(
-                    data["conf"][i]
-                )
-
-            except Exception:
-                confidence = 0.0
+            confidence = item["confidence"]
 
             if confidence < 5:
                 continue
 
-            x = data["left"][i] / scale
-            y = data["top"][i] / scale
-            w = data["width"][i] / scale
-            h = data["height"][i] / scale
+            x = item["left"] / scale
+            y = item["top"] / scale
+            w = item["width"] / scale
+            h = item["height"] / scale
 
             results.append({
                 "text": raw,
@@ -1386,9 +1504,9 @@ def ocr_speedtest_data(image, config, invert=False):
                 "cx": x + w / 2,
                 "cy": y + h / 2,
                 "confidence": confidence,
-                "block_num": data["block_num"][i],
-                "par_num": data["par_num"][i],
-                "line_num": data["line_num"][i],
+                "block_num": item["block_num"],
+                "par_num": item["par_num"],
+                "line_num": item["line_num"],
             })
 
         return (
@@ -2205,12 +2323,10 @@ def _format_detected_speed(number, value_mbps, multiplier=1.0):
 
 def parse_speedtest_ocr_pass(
     image,
-    config,
     invert=False
 ):
     items, w_orig, h_orig = ocr_speedtest_data(
         image,
-        config,
         invert
     )
 
@@ -2815,7 +2931,7 @@ def _speed_digit_vote(
     if fast:
         # The focused card crop already isolates large, high-contrast
         # digits. Two variants are usually enough and avoid dozens of
-        # repeated Tesseract launches per value.
+        # repeated OCR inference per value.
         variants = [
             ("gray", roi),
             (
@@ -2828,12 +2944,10 @@ def _speed_digit_vote(
                 )[1]
             ),
         ]
-        psms = (8,)
     else:
         variants = [
             ("gray", roi)
         ]
-        psms = (8, 13)
 
     for threshold in (() if fast else (
         100,
@@ -2878,21 +2992,13 @@ def _speed_digit_vote(
             interpolation=cv2.INTER_CUBIC
         )
 
-        for psm in psms:
+        text = ocr_image_to_string(
+            padded,
+            allowlist="0123456789"
+        ).strip()
 
-            text = pytesseract.image_to_string(
-                padded,
-                config=(
-                    f"--psm {psm} "
-                    f"-c tessedit_char_whitelist=0123456789"
-                )
-            ).strip()
-
-            if re.fullmatch(
-                r"\d",
-                text
-            ):
-                votes.append(text)
+        if re.fullmatch(r"\d", text):
+            votes.append(text)
 
     if not votes:
         return "", 0.0
@@ -3013,7 +3119,6 @@ def _speed_ocr_decimal_votes(
             cv2.threshold(roi, 140, 255, cv2.THRESH_BINARY)[1],
             cv2.threshold(roi, 140, 255, cv2.THRESH_BINARY_INV)[1],
         ]
-        psms = (7, 8)
     else:
         variants = [roi]
         for threshold in (100, 120, 140, 160, 180, 200):
@@ -3028,7 +3133,6 @@ def _speed_ocr_decimal_votes(
                     roi, threshold, 255, cv2.THRESH_BINARY_INV
                 )[1]
             )
-        psms = (6, 7, 8, 13)
 
     for variant in variants:
 
@@ -3040,66 +3144,34 @@ def _speed_ocr_decimal_votes(
             interpolation=cv2.INTER_CUBIC
         )
 
-        for psm in psms:
-
-            try:
-                text = pytesseract.image_to_string(
-                    enlarged,
-                    config=(
-                        f"--psm {psm} "
-                        f"-c tessedit_char_whitelist=0123456789.,"
-                    )
-                )
-
-            except Exception:
-                continue
-
-            text = _normalize_speed_ocr_text(
-                text
+        try:
+            text = ocr_image_to_string(
+                enlarged,
+                allowlist="0123456789.,"
             )
+        except Exception:
+            continue
 
-            if not text:
-                continue
+        text = _normalize_speed_ocr_text(text)
+        if not text:
+            continue
 
-            matches = re.findall(
-                r"(\d{1,6})[.,](\d{1,4})",
-                text
-            )
+        matches = re.findall(
+            r"(\d{1,6})[.,](\d{1,4})",
+            text
+        )
 
-            for left, right in matches:
+        for left, right in matches:
+            total_digits = len(left) + len(right)
+            decimal_index = len(left)
 
-                total_digits = (
-                    len(left)
-                    + len(right)
-                )
-
-                decimal_index = len(left)
-
-                if (
-                    total_digits
-                    == expected_digit_count
-                ):
-                    score = 1.0
-
-                    # Two decimal places are common in Speedtest
-                    # values such as 87.42 / 18.31.
-                    if len(right) == 2:
-                        score += 0.5
-
-                    votes[
-                        decimal_index
-                    ] += score
-
-                elif abs(
-                    total_digits
-                    - expected_digit_count
-                ) == 1:
-
-                    # Weaker evidence when OCR missed/added
-                    # one digit.
-                    votes[
-                        decimal_index
-                    ] += 0.25
+            if total_digits == expected_digit_count:
+                score = 1.0
+                if len(right) == 2:
+                    score += 0.5
+                votes[decimal_index] += score
+            elif abs(total_digits - expected_digit_count) == 1:
+                votes[decimal_index] += 0.25
 
     return votes
 
@@ -4032,29 +4104,15 @@ def _speed_card_unit(
                 interpolation=cv2.INTER_CUBIC
             )
 
-        for psm in (
-            6,
-            7,
-            11,
-            13
-        ):
+        text = ocr_image_to_string(variant).strip()
 
-            text = pytesseract.image_to_string(
-                variant,
-                config=f"--psm {psm}"
-            ).strip()
+        if text:
+            texts.append(text)
 
-            if text:
-                texts.append(
-                    text
-                )
+        recognized, multiplier = _speed_unit_multiplier(text)
 
-            recognized, multiplier = _speed_unit_multiplier(
-                text
-            )
-
-            if recognized:
-                return True, multiplier
+        if recognized:
+            return True, multiplier
 
     joined = (
         " ".join(texts)
@@ -4122,26 +4180,16 @@ def _speed_card_label(
 
     text_candidates = []
 
-    for psm in (
-        6,
-        7,
-        11,
-        12
-    ):
+    text = ocr_image_to_string(roi).strip().lower()
 
-        text = pytesseract.image_to_string(
-            roi,
-            config=f"--psm {psm}"
-        ).strip().lower()
-
-        if text:
-            text_candidates.append(
-                re.sub(
-                    r"[^a-z]",
-                    "",
-                    text
-                )
+    if text:
+        text_candidates.append(
+            re.sub(
+                r"[^a-z]",
+                "",
+                text
             )
+        )
 
     joined = " ".join(
         text_candidates
@@ -4200,8 +4248,8 @@ def _speed_card_ocr_number(card_image, visual_seed=None):
     """OCR just the large number area of one metric card as a rescue path.
 
     This deliberately runs only when connected-component recognition is empty
-    or collapses a likely speed into one digit (e.g. 7). Multiple PSM results
-    must agree on the digit sequence so unrelated small numbers do not win.
+    or collapses a likely speed into one digit (e.g. 7). Independent image
+    variants must agree on the digit sequence so unrelated small numbers do not win.
     """
     if card_image is None or card_image.size == 0:
         return None
@@ -4233,40 +4281,36 @@ def _speed_card_ocr_number(card_image, visual_seed=None):
                 pass
 
             for variant in variants:
-                for psm in (7, 13, 6):
-                    try:
-                        raw = pytesseract.image_to_string(
-                            variant,
-                            config=(
-                                f"--psm {psm} "
-                                "-c tessedit_char_whitelist=0123456789.,"
-                            ),
-                        ).strip()
-                    except Exception:
-                        continue
-                    if not raw:
-                        continue
-                    raw = raw.replace(",", ".")
-                    match = re.search(r"(?<!\d)(\d+(?:\.\d+)?)(?!\d)", raw)
-                    if not match:
-                        continue
-                    token = match.group(1)
-                    digits = re.sub(r"\D", "", token)
-                    if not digits:
-                        continue
-                    try:
-                        numeric = float(token)
-                    except ValueError:
-                        continue
-                    if not (0 < numeric <= 10000):
-                        continue
-                    decimal_index = len(token.split(".", 1)[0]) if "." in token else None
-                    candidates.append({
-                        "token": token,
-                        "digits": digits,
-                        "numeric": numeric,
-                        "decimal_index": decimal_index,
-                    })
+                try:
+                    raw = ocr_image_to_string(
+                        variant,
+                        allowlist="0123456789.,",
+                    ).strip()
+                except Exception:
+                    continue
+                if not raw:
+                    continue
+                raw = raw.replace(",", ".")
+                match = re.search(r"(?<!\d)(\d+(?:\.\d+)?)(?!\d)", raw)
+                if not match:
+                    continue
+                token = match.group(1)
+                digits = re.sub(r"\D", "", token)
+                if not digits:
+                    continue
+                try:
+                    numeric = float(token)
+                except ValueError:
+                    continue
+                if not (0 < numeric <= 10000):
+                    continue
+                decimal_index = len(token.split(".", 1)[0]) if "." in token else None
+                candidates.append({
+                    "token": token,
+                    "digits": digits,
+                    "numeric": numeric,
+                    "decimal_index": decimal_index,
+                })
 
         if not candidates:
             return None
@@ -4557,7 +4601,6 @@ def _parse_speedtest_stacked_label_cards(image, ocr_result=None):
         if ocr_result is None:
             ocr_result = ocr_speedtest_data(
                 image,
-                "--psm 6",
                 invert=False
             )
         items, w_orig, h_orig = ocr_result
@@ -4584,7 +4627,6 @@ def _parse_speedtest_stacked_label_cards(image, ocr_result=None):
             if _is_dark_image(image):
                 items, w_orig, h_orig = ocr_speedtest_data(
                     image,
-                    "--psm 6",
                     invert=True
                 )
                 dl_labels, ul_labels = find_speed_labels(items)
@@ -4703,7 +4745,6 @@ def _parse_speedtest_unit_anchored(image, ocr_result=None):
         if ocr_result is None:
             ocr_result = ocr_speedtest_data(
                 image,
-                "--psm 6",
                 invert=False
             )
         items, w_orig, h_orig = ocr_result
@@ -4848,10 +4889,9 @@ def parse_speedtest_image(
         }
 
     # One base OCR pass is shared by the stacked-card and unit-anchored
-    # recognizers. This avoids paying for the same PSM-6 OCR twice.
+    # recognizers. This avoids running whole-image OCR twice.
     base_ocr = ocr_speedtest_data(
         image,
-        "--psm 6",
         invert=False
     )
 
@@ -4919,39 +4959,21 @@ def parse_speedtest_image(
     ):
         return card_result
 
-    # Stage 4: expensive multi-PSM fallback only when the focused recognizers
+    # Stage 4: slower OCR fallback only when the focused recognizers
     # failed to produce a complete pair. Start with one likely configuration
     # and stop immediately when labels, units, and both values agree strongly.
     dark = _is_dark_image(image)
     if dark:
-        passes = [
-            ("--psm 6", True),
-            ("--psm 11", True),
-            ("--psm 6", False),
-            ("--psm 12", True),
-            ("--psm 11", False),
-            ("--psm 3", False),
-        ]
+        passes = (True, False)
     else:
-        passes = [
-            ("--psm 6", False),
-            ("--psm 11", False),
-            ("--psm 12", False),
-            ("--psm 6", True),
-            ("--psm 3", False),
-            ("--psm 4", False),
-        ]
+        passes = (False, True)
 
     results = []
     pair_counts = Counter()
     pair_values = {}
 
-    for config, invert in passes:
-        result = parse_speedtest_ocr_pass(
-            image,
-            config,
-            invert
-        )
+    for invert in passes:
+        result = parse_speedtest_ocr_pass(image, invert)
 
         download = result.get("download", "")
         upload = result.get("upload", "")
@@ -4973,7 +4995,7 @@ def parse_speedtest_image(
 
             # These per-pass scores strongly reward label and Mbps-unit
             # proximity. A complete, high-scoring pair is safe to accept
-            # without running the remaining Tesseract configurations.
+            # without running the remaining image variants.
             if result.get("score", 0.0) >= 120.0 and pair_quality >= 50.0:
                 return {
                     "download": download,
@@ -5144,8 +5166,8 @@ def analyze_image_mat(image):
     gnet_kw_orig = gnet_keyword_score(text_orig)
     speed_kw_orig = speedtest_keyword_score(text_orig)
 
-    # Parsing text is inexpensive compared with launching another Tesseract
-    # process, so use it to decide whether targeted preprocessing is needed.
+    # Parsing text is inexpensive compared with another OCR inference, so use
+    # it to decide whether targeted preprocessing is needed.
     gnet_orig = parse_gnet(text_orig)
     original_field_count = count_gnet_fields(gnet_orig)
     original_confidence = float(gnet_orig.get("confidence", 0.0) or 0.0)
@@ -5596,18 +5618,7 @@ def _is_likely_speedtest_image(image, text="", speed_score=0):
 def process_archive_task(
     task_data
 ):
-    archive_path, tesseract_cmd, seven_zip = task_data
-
-    if (
-        tesseract_cmd
-        and pytesseract
-    ):
-        pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
-
-    base_dir = get_bundled_base_dir()
-    bundled_tessdata = os.path.join(base_dir, "tesseract", "tessdata")
-    if os.path.isdir(bundled_tessdata):
-        os.environ.setdefault("TESSDATA_PREFIX", bundled_tessdata)
+    archive_path, seven_zip = task_data
 
     configure_rar_tool(seven_zip)
 
@@ -6008,15 +6019,25 @@ def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--folder", default=None)
     parser.add_argument("--workers", type=int, default=None)
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default=None)
     parser.add_argument("--no-pause", action="store_true")
     args, _ = parser.parse_known_args()
 
     if args.workers is not None:
         MAX_WORKERS = max(1, min(10, int(args.workers)))
         os.environ["OCR_MAX_WORKERS"] = str(MAX_WORKERS)
+    elif args.device == "cuda":
+        MAX_WORKERS = CUDA_ARCHIVE_WORKERS
+        os.environ["OCR_MAX_WORKERS"] = str(MAX_WORKERS)
+        print(
+            "NVIDIA CUDA selected; using "
+            f"{MAX_WORKERS} archive worker(s)."
+        )
     else:
-        # Show worker selection as the first UI when the script opens.
-        select_worker_count()
+        select_worker_count(show_device=args.device is None)
+
+    if args.device is None:
+        args.device = OCR_DEVICE if args.workers is None else "auto"
 
     print(
         "=" * 70
@@ -6034,25 +6055,33 @@ def main():
         "=" * 70
     )
 
-    if (
-        cv2 is None
-        or pytesseract is None
-    ):
-
-        print(
-            "\nERROR: OpenCV or pytesseract is missing."
+    missing_modules = [
+        name
+        for name, module in (
+            ("opencv-python (cv2)", cv2),
+            ("easyocr", easyocr),
+            ("torch", torch),
         )
-
-        return
-
-    if not configure_tesseract():
-
-        print(
-            "\nERROR: Tesseract OCR executable not found."
+        if module is None
+    ]
+    if missing_modules:
+        venv_python = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            ".venv",
+            "Scripts",
+            "python.exe",
         )
-
-        wait_for_exit(args.no_pause)
-
+        print(
+            f"\nERROR: Python {sys.executable} is missing: "
+            f"{', '.join(missing_modules)}."
+        )
+        if os.path.isfile(venv_python):
+            print(
+                "\nUse the project environment instead:\n"
+                f'"{venv_python}" "OCR HC.py" --device cuda'
+            )
+        else:
+            print("\nInstall dependencies with:\npython -m pip install -r requirements.txt")
         return
 
     seven_zip = find_7zip()
@@ -6090,13 +6119,16 @@ def main():
 
         return
 
+    if not configure_ocr_engine(args.device):
+        wait_for_exit(args.no_pause)
+        return
+
     tasks = [
         (
             os.path.join(
                 folder,
                 archive_name
             ),
-            TESSERACT_PATH,
             seven_zip
         )
         for archive_name in archives
@@ -6104,7 +6136,7 @@ def main():
 
     results = []
 
-    with ProcessPoolExecutor(
+    with ThreadPoolExecutor(
         max_workers=worker_count
     ) as executor:
 
@@ -6179,5 +6211,4 @@ def main():
 
 
 if __name__ == "__main__":
-    multiprocessing.freeze_support()
     main()
